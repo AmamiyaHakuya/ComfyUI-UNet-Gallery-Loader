@@ -386,6 +386,7 @@ function openManager(node, onApplied) {
     cfg: null, jobs: [], jobTimer: null, info: {}, rinfo: {}, trans: {}, showOrig: {}, sampleOpen: {}, tick: 0, settingsMsg: "",
     batch: null, batchTimer: null, batchLastKey: "",
     recommend: {}, recTimer: null, showRecommend: localStorage.getItem("ugl-show-recommend") !== "0",
+    aiModels: [], aiModelsMsg: "",
     disc: { query: "", group: "", sort: "Highest Rated", period: "AllTime", items: [], next: "", loading: false, error: "", warn: "",
             loaded: false, selected: null, versionId: null, fileId: null, folder: null, imgIdx: 0, msg: "", msgErr: false, unblur: {} }
   };
@@ -769,7 +770,9 @@ function openManager(node, onApplied) {
     const job = st.job || {};
     const busy = job.state === "queued" || job.state === "running";
     const cfg = state.cfg || {};
-    const using = cfg.ai_using === "local" ? ("本地模型" + (cfg.ai_local_model ? "，" + cfg.ai_local_model : "")) : ("API" + (cfg.ai_model ? "，" + cfg.ai_model : ""));
+    const usingName = { local: "本地模型", llama: "llama", ollama: "Ollama", api: "API" }[cfg.ai_using] || "API";
+    const usingModel = cfg.ai_using === "local" ? cfg.ai_local_model : cfg.ai_model;
+    const using = usingName + (usingModel ? "，" + usingModel : "");
     let html = '<div class="ugl-sec ugl-secrow"><span>推荐参数</span>' +
       '<select data-rec-show="1" aria-label="是否显示推荐参数"><option value="1"' + (state.showRecommend ? " selected" : "") + '>显示推荐参数</option><option value="0"' + (!state.showRecommend ? " selected" : "") + ">不显示推荐参数</option></select></div>" +
       '<div class="ugl-rec"><div class="ugl-rec-bar"><span class="ugl-status">当前来源：' + esc(using) + "</span>" +
@@ -1425,19 +1428,24 @@ function openManager(node, onApplied) {
       '<div class="ugl-set-card"><h3>AI 推荐参数</h3>' +
       '<div class="ugl-status">提取时把当前模型页面交给 AI，提示词是：根据页面提取该模型的推荐参数设置。插件接收输出并保存字段。</div>' +
       '<div class="ugl-field"><label for="ugl-ai-provider">来源</label><select id="ugl-ai-provider" data-ai="provider">' +
-      '<option value="auto"' + ((cfg.ai_provider || "auto") === "auto" ? " selected" : "") + ">自动：填了 API 用 API，否则用本地模型</option>" +
+      '<option value="auto"' + ((cfg.ai_provider || "auto") === "auto" ? " selected" : "") + ">自动：API 可用就用 API，否则用 llama / Ollama / 本地模型</option>" +
       '<option value="api"' + (cfg.ai_provider === "api" ? " selected" : "") + ">只用 API</option>" +
-      '<option value="local"' + (cfg.ai_provider === "local" ? " selected" : "") + ">只用本地模型</option></select></div>" +
-      '<div class="ugl-status">当前实际使用：' + esc(cfg.ai_using === "local" ? "本地模型" : "API") + "</div>" +
-      '<div class="ugl-field"><label for="ugl-ai-url">API 接口地址</label><input id="ugl-ai-url" type="text" class="ugl-ai-url" placeholder="https://api.deepseek.com/v1 或 http://127.0.0.1:1234/v1" value="' + esc(cfg.ai_base_url || "") + '"></div>' +
-      '<div class="ugl-field"><label for="ugl-ai-model">API 模型名</label><input id="ugl-ai-model" type="text" class="ugl-ai-model" placeholder="deepseek-chat" value="' + esc(cfg.ai_model || "") + '"></div>' +
+      '<option value="llama"' + (cfg.ai_provider === "llama" ? " selected" : "") + ">只用 llama</option>" +
+      '<option value="ollama"' + (cfg.ai_provider === "ollama" ? " selected" : "") + ">只用 Ollama</option>" +
+      '<option value="local"' + (cfg.ai_provider === "local" ? " selected" : "") + ">只用本地 GGUF</option></select></div>" +
+      '<div class="ugl-status">当前实际使用：' + esc(({ local: "本地模型", llama: "llama", ollama: "Ollama", api: "API" }[cfg.ai_using] || "API") + (cfg.ai_using === "local" ? (cfg.ai_local_model ? "，" + cfg.ai_local_model : "") : (cfg.ai_model ? "，" + cfg.ai_model : ""))) + "</div>" +
+      '<div class="ugl-field"><label for="ugl-ai-url">接口地址</label><input id="ugl-ai-url" type="text" class="ugl-ai-url" placeholder="' + esc(cfg.ai_provider === "llama" ? "http://127.0.0.1:9931" : (cfg.ai_provider === "ollama" ? "http://127.0.0.1:11434" : "https://api.deepseek.com/v1 或 http://127.0.0.1:1234/v1")) + '" value="' + esc(cfg.ai_base_url || "") + '"></div>' +
+      '<div class="ugl-field"><label for="ugl-ai-model">模型名</label><div class="row"><input id="ugl-ai-model" type="text" class="ugl-ai-model" placeholder="从接口获取后选择，或手动填写" value="' + esc(cfg.ai_model || "") + '">' +
+      '<button class="ugl-btn" data-ai="models">获取可用模型</button></div>' +
+      ((state.aiModels || []).length ? '<select id="ugl-ai-model-list" data-ai="model-list">' + state.aiModels.map(function (n) { return '<option value="' + esc(n) + '"' + (cfg.ai_model === n ? " selected" : "") + ">" + esc(n) + "</option>"; }).join("") + "</select>" : "") +
+      (state.aiModelsMsg ? '<div class="ugl-status">' + esc(state.aiModelsMsg) + "</div>" : "") + "</div>" +
       '<div class="ugl-field"><label for="ugl-ai-key">API Key</label><div class="row"><input id="ugl-ai-key" type="password" class="ugl-ai-key" autocomplete="off" placeholder="' + (cfg.ai_api_key_set ? "已保存，留空就是不修改" : "本机接口可以不填") + '">' +
       '<button class="ugl-btn primary" data-ai="save">保存 AI 设置</button><button class="ugl-btn" data-ai="test">测试</button>' +
       (cfg.ai_api_key_set ? '<button class="ugl-btn danger" data-ai="clear">删除 AI Key</button>' : "") + "</div></div>" +
-      '<div class="ugl-field"><label for="ugl-ai-local">本地模型</label><select id="ugl-ai-local" data-ai="local">' +
+      '<div class="ugl-field"><label for="ugl-ai-local">本地 GGUF</label><select id="ugl-ai-local" data-ai="local">' +
       ((cfg.ai_local_models || []).length ? (cfg.ai_local_models || []).map(function (n) { return '<option value="' + esc(n) + '"' + (cfg.ai_local_model === n ? " selected" : "") + ">" + esc(n) + "</option>"; }).join("") : '<option value="">models/LLM 里没有 .gguf</option>') +
       "</select></div>" +
-      '<div class="ugl-status">' + (cfg.ai_llama_available ? "本地模型走 models/LLM 里的 GGUF。" : "当前环境没有 llama_cpp，本地模型不可用，请填写 API。") + " Key 只保存在本机，界面不会再显示。</div></div>" +
+      '<div class="ugl-status">llama 默认找 127.0.0.1:9931 和 8080，Ollama 默认找 127.0.0.1:11434。本地 GGUF 仍只读 models/LLM。' + (cfg.ai_llama_available ? "" : " 当前环境没有 llama_cpp，本地 GGUF 不可用。") + " Key 只保存在本机，界面不会再显示。</div></div>" +
       (state.settingsMsg ? '<div class="' + (state.settingsErr ? "ugl-err" : "ugl-status-ok") + '" style="font-size:13px">' + esc(state.settingsMsg) + "</div>" : "") +
       "</div>";
     const keyEl = pageEl.querySelector(".ugl-key");
@@ -1482,7 +1490,40 @@ function openManager(node, onApplied) {
     if (aiClr) aiClr.onclick = async function () {
       try { state.cfg = await postJSON("/online/config", { clear_ai_api_key: true }); msg("已删除 AI Key"); } catch (e) { msg(e.message, true); }
     };
-    pageEl.querySelector('[data-ai="provider"]').onchange = async function () { try { await aiSave(); msg("已切换 AI 来源"); } catch (e) { msg(e.message, true); } };
+    pageEl.querySelector('[data-ai="provider"]').onchange = async function () {
+      const provider = pageEl.querySelector('[data-ai="provider"]').value;
+      const urlEl = pageEl.querySelector(".ugl-ai-url");
+      const url = urlEl.value.trim();
+      if (provider === "llama" && (!url || /^https:\/\//i.test(url) || /11434/.test(url))) urlEl.value = "http://127.0.0.1:9931";
+      if (provider === "ollama" && (!url || /^https:\/\//i.test(url) || /9931|8080/.test(url))) urlEl.value = "http://127.0.0.1:11434";
+      try { await aiSave(); msg("已切换 AI 来源"); } catch (e) { msg(e.message, true); }
+    };
+    pageEl.querySelector('[data-ai="models"]').onclick = async function () {
+      msg("正在获取可用模型…");
+      try {
+        const provider = pageEl.querySelector('[data-ai="provider"]').value;
+        const body = {
+          ai_provider: provider,
+          ai_base_url: pageEl.querySelector(".ugl-ai-url").value.trim()
+        };
+        const key = pageEl.querySelector(".ugl-ai-key").value.trim();
+        if (key) body.ai_api_key = key;
+        const r = await postJSON("/ai/models", body);
+        state.aiModels = r.models || [];
+        state.aiModelsMsg = r.message || "";
+        if (r.base_url && (provider === "llama" || provider === "ollama")) pageEl.querySelector(".ugl-ai-url").value = r.base_url;
+        if (state.aiModels.length && state.aiModels.indexOf(pageEl.querySelector(".ugl-ai-model").value.trim()) < 0) {
+          pageEl.querySelector(".ugl-ai-model").value = state.aiModels[0];
+        }
+        await aiSave();
+        msg(r.message || (r.ok ? "已获取模型列表" : "没有拿到模型"), !r.ok);
+      } catch (e) { msg(e.message, true); }
+    };
+    const modelList = pageEl.querySelector('[data-ai="model-list"]');
+    if (modelList) modelList.onchange = async function () {
+      pageEl.querySelector(".ugl-ai-model").value = modelList.value;
+      try { await aiSave(); msg("已选择模型：" + modelList.value); } catch (e) { msg(e.message, true); }
+    };
     pageEl.querySelector('[data-ai="local"]').onchange = async function () { try { await aiSave(); msg("已选择本地模型"); } catch (e) { msg(e.message, true); } };
   }
 

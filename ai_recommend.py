@@ -1,9 +1,9 @@
 """Ask an AI to read the model page and extract recommended generation settings.
 
 The gallery caches the Civitai page (description, version notes, author settings, sample params).
-Settings can point at an OpenAI-compatible API. When that is empty, or the user picks the local
-model, the same prompt goes to a GGUF in models/LLM. The parsed fields are stored so the UI can
-choose whether to show them.
+Settings can point at an OpenAI-compatible API, a local Ollama, or a local llama server.
+When those are empty, or the user picks the local model, the same prompt goes to a GGUF in
+models/LLM. The parsed fields are stored so the UI can choose whether to show them.
 """
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.error
@@ -76,6 +78,11 @@ _jobs: dict[str, dict] = {}
 _llm = None
 _llm_path = ""
 _llm_lock = threading.Lock()
+_probe_cache = {"at": 0.0, "llama": "", "ollama": ""}
+
+AI_PROVIDERS = ("auto", "api", "ollama", "llama", "local")
+OLLAMA_DEFAULT = "http://127.0.0.1:11434"
+LLAMA_DEFAULTS = ("http://127.0.0.1:9931", "http://127.0.0.1:8080")
 
 
 def _dir() -> str:
@@ -126,24 +133,204 @@ def llama_available() -> bool:
         return False
 
 
+def _is_local_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "127.0.0.1" in low or "localhost" in low
+
+
+def _root_url(base: str) -> str:
+    base = (base or "").strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return base.rstrip("/")
+
+
+def _http_json(url: str, key: str = "", timeout: float = 8):
+    headers = {"User-Agent": G.USER_AGENT, "Accept": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _parse_model_list(data) -> list[str]:
+    if isinstance(data, dict):
+        items = data.get("data") or data.get("models") or []
+    elif isinstance(data, list):
+        items = data
+    else:
+        items = []
+    names = []
+    seen = set()
+    for item in items:
+        if isinstance(item, str):
+            name = item
+        elif isinstance(item, dict):
+            name = item.get("id") or item.get("name") or item.get("model") or ""
+        else:
+            name = ""
+        name = str(name).strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _models_from_base(base: str, key: str = "", timeout: float = 8) -> list[str]:
+    root = _root_url(base)
+    if not root:
+        return []
+    last_err = None
+    for url in (root + "/v1/models", root + "/models", root + "/api/tags"):
+        try:
+            models = _parse_model_list(_http_json(url, key, timeout))
+            if models:
+                return models
+        except Exception as exc:
+            last_err = exc
+    if last_err:
+        raise last_err
+    return []
+
+
+def _probe_url(base: str) -> bool:
+    root = _root_url(base)
+    for url in (root + "/v1/models", root + "/api/tags"):
+        try:
+            _http_json(url, timeout=0.4)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def probe_local_servers() -> dict:
+    now = time.time()
+    if now - _probe_cache["at"] < 8:
+        return {"llama": _probe_cache["llama"], "ollama": _probe_cache["ollama"]}
+    llama = ""
+    for url in LLAMA_DEFAULTS:
+        if _probe_url(url):
+            llama = url
+            break
+    ollama = OLLAMA_DEFAULT if _probe_url(OLLAMA_DEFAULT) else ""
+    _probe_cache.update(at=now, llama=llama, ollama=ollama)
+    return {"llama": llama, "ollama": ollama}
+
+
+def list_llama_preset_models() -> list[str]:
+    path = os.path.join(os.path.expanduser("~"), ".llama", "models.user.ini")
+    if not os.path.isfile(path):
+        return []
+    names = []
+    seen = set()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                text = line.strip()
+                if text.startswith("[") and text.endswith("]") and len(text) > 2:
+                    name = text[1:-1].strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        names.append(name)
+    except Exception:
+        return []
+    return names
+
+
+def list_ollama_cli_models() -> list[str]:
+    exe = shutil.which("ollama")
+    if not exe:
+        return []
+    try:
+        out = subprocess.check_output(
+            [exe, "list"], timeout=8, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace"
+        )
+    except Exception:
+        return []
+    names = []
+    for i, line in enumerate(out.splitlines()):
+        if i == 0 and line.lower().startswith("name"):
+            continue
+        parts = line.split()
+        if parts:
+            names.append(parts[0])
+    return names
+
+
+def resolve_http_base(provider: str, base: str) -> str:
+    base = (base or "").strip()
+    if provider == "ollama":
+        if base and _is_local_url(base) and "11434" in base:
+            return base
+        if base and _is_local_url(base) and "9931" not in base and "8080" not in base:
+            return base
+        return OLLAMA_DEFAULT
+    if provider == "llama":
+        if base and _is_local_url(base) and "11434" not in base:
+            return base
+        probed = probe_local_servers().get("llama") or ""
+        return probed or LLAMA_DEFAULTS[0]
+    return base
+
+
 def ai_config() -> dict:
     raw = _raw_config()
     models = list_local_models()
-    provider = raw.get("ai_provider") if raw.get("ai_provider") in ("auto", "api", "local") else "auto"
+    provider = raw.get("ai_provider") if raw.get("ai_provider") in AI_PROVIDERS else "auto"
     local_model = str(raw.get("ai_local_model") or "").strip()
     if local_model not in models:
         local_model = models[0] if models else ""
     base = str(raw.get("ai_base_url") or "").strip()
     model = str(raw.get("ai_model") or "").strip()
     key_set = bool(str(raw.get("ai_api_key") or "").strip())
-    api_ready = bool(base and model and (key_set or "127.0.0.1" in base or "localhost" in base))
+    api_ready = bool(base and model and (key_set or _is_local_url(base)))
     local_ready = bool(local_model and llama_available())
+    llama_base = resolve_http_base("llama", base if provider == "llama" else "")
+    ollama_base = resolve_http_base("ollama", base if provider == "ollama" else "")
+    llama_ready = bool(model and provider == "llama")
+    ollama_ready = bool(model and provider == "ollama")
     if provider == "api":
         using = "api"
     elif provider == "local":
         using = "local"
+    elif provider == "llama":
+        using = "llama"
+    elif provider == "ollama":
+        using = "ollama"
+    elif api_ready:
+        using = "api"
     else:
-        using = "api" if api_ready else "local"
+        probed = probe_local_servers()
+        if probed.get("llama"):
+            using = "llama"
+            llama_ready = True
+            if not base:
+                base = probed["llama"]
+        elif probed.get("ollama"):
+            using = "ollama"
+            ollama_ready = True
+            if not base:
+                base = probed["ollama"]
+        else:
+            using = "local"
+    if using == "llama" and not model:
+        presets = list_llama_preset_models()
+        if presets:
+            model = presets[0]
+            llama_ready = True
+    if using == "ollama" and not model:
+        try:
+            found = _models_from_base(ollama_base, timeout=1.5)
+        except Exception:
+            found = list_ollama_cli_models()
+        if found:
+            model = found[0]
+            ollama_ready = True
+    http_ready = api_ready if using == "api" else (llama_ready if using == "llama" else (ollama_ready if using == "ollama" else False))
     return {
         "ai_provider": provider,
         "ai_using": using,
@@ -151,17 +338,20 @@ def ai_config() -> dict:
         "ai_model": model,
         "ai_api_key_set": key_set,
         "ai_api_ready": api_ready,
+        "ai_http_ready": http_ready,
         "ai_local_model": local_model,
         "ai_local_models": models,
         "ai_local_ready": local_ready,
         "ai_llama_available": llama_available(),
+        "ai_llama_url": llama_base,
+        "ai_ollama_url": ollama_base,
     }
 
 
 def save_ai_config(body: dict) -> None:
     path = os.path.join(G.data_dir(), "config.json")
     raw = G._read_json(path)
-    if body.get("ai_provider") in ("auto", "api", "local"):
+    if body.get("ai_provider") in AI_PROVIDERS:
         raw["ai_provider"] = body["ai_provider"]
     if isinstance(body.get("ai_base_url"), str):
         url = body["ai_base_url"].strip()
@@ -172,8 +362,8 @@ def save_ai_config(body: dict) -> None:
         raw["ai_base_url"] = url
     if isinstance(body.get("ai_model"), str):
         model = body["ai_model"].strip()
-        if len(model) > 120:
-            raise ValueError("AI 模型名太长")
+        if len(model) > 240 or re.search(r"[\x00-\x1f\x7f]", model):
+            raise ValueError("AI 模型名太长或含有非法字符")
         raw["ai_model"] = model
     if isinstance(body.get("ai_local_model"), str):
         name = os.path.basename(body["ai_local_model"].strip())
@@ -424,45 +614,209 @@ def _call_local(page_text: str) -> tuple[str, dict]:
     return str(text or ""), {"provider": "local", "model": model_name}
 
 
-def call_ai(page_text: str) -> tuple[str, dict]:
-    cfg = ai_config()
-    if cfg["ai_using"] == "local":
-        if not cfg["ai_local_ready"]:
-            raise ValueError("本地模型不可用。请在设置里选择 models/LLM 中的模型，或改填 API。")
-        return _call_local(page_text)
-    if not cfg["ai_api_ready"]:
-        raise ValueError("API 还没填完整。请在设置里填写接口地址、模型名和 API Key，或改用本地模型。")
-    raw = _raw_config()
-    key = str(raw.get("ai_api_key") or "").strip()
-    base = cfg["ai_base_url"]
-    model = cfg["ai_model"]
+def _message_text(data: dict) -> str:
+    msg = ((data.get("choices") or [{}])[0] or {}).get("message") or {}
+    text = msg.get("content")
+    if isinstance(text, list):
+        text = "".join(str(p.get("text") or "") if isinstance(p, dict) else str(p) for p in text)
+    text = str(text or "").strip()
+    if text:
+        return text
+    return str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+
+
+def _chat_messages(page_text: str) -> list[dict]:
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt(page_text)},
+    ]
+
+
+def _call_http(page_text: str, base: str, model: str, key: str, provider: str, timeout: int = 120) -> tuple[str, dict]:
     payload = {
         "model": model,
         "temperature": 0.1,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt(page_text)},
-        ],
+        "messages": _chat_messages(page_text),
     }
     headers = {"Content-Type": "application/json", "User-Agent": G.USER_AGENT}
     if key:
         headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(_chat_url(base), data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        text = _message_text(data)
+        if text:
+            return text, {"provider": provider, "model": model}
+        raise ValueError("AI 接口返回格式无法识别")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")[:300]
+        if provider == "ollama":
+            try:
+                return _call_ollama_native(page_text, base, model, timeout)
+            except Exception:
+                pass
         raise ValueError(f"AI 接口返回 {exc.code}: {body or exc.reason}") from exc
+    except ValueError:
+        raise
     except Exception as exc:
+        if provider == "ollama":
+            try:
+                return _call_ollama_native(page_text, base, model, timeout)
+            except Exception:
+                pass
         raise ValueError(f"AI 接口请求失败：{exc}") from exc
+
+
+def _call_ollama_native(page_text: str, base: str, model: str, timeout: int = 120) -> tuple[str, dict]:
+    payload = {"model": model, "messages": _chat_messages(page_text), "stream": False, "options": {"temperature": 0.1}}
+    headers = {"Content-Type": "application/json", "User-Agent": G.USER_AGENT}
+    req = urllib.request.Request(_root_url(base) + "/api/chat", data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    text = str(((data.get("message") or {}).get("content")) or "").strip()
+    if not text:
+        raise ValueError("Ollama 返回格式无法识别")
+    return text, {"provider": "ollama", "model": model}
+
+
+def _retryable(exc: Exception) -> bool:
+    text = str(exc)
+    return any(code in text for code in ("返回 502", "返回 503", "返回 504", "timed out", "Timeout"))
+
+
+def _call_http_retry(page_text: str, base: str, model: str, key: str, provider: str, timeout: int = 120) -> tuple[str, dict]:
     try:
-        text = data["choices"][0]["message"]["content"]
+        return _call_http(page_text, base, model, key, provider, timeout)
     except Exception as exc:
-        raise ValueError("AI 接口返回格式无法识别") from exc
-    if isinstance(text, list):
-        text = "".join(str(p.get("text") or "") if isinstance(p, dict) else str(p) for p in text)
-    return str(text or ""), {"provider": "api", "model": model}
+        if not _retryable(exc):
+            raise
+        time.sleep(1.2)
+        return _call_http(page_text, base, model, key, provider, timeout)
+
+
+def _saved_key() -> str:
+    return str(_raw_config().get("ai_api_key") or "").strip()
+
+
+def call_ai(page_text: str) -> tuple[str, dict]:
+    cfg = ai_config()
+    using = cfg["ai_using"]
+    if using == "local":
+        if not cfg["ai_local_ready"]:
+            raise ValueError("本地模型不可用。请在设置里选择 models/LLM 中的模型，或改填 API。")
+        return _call_local(page_text)
+    key = _saved_key()
+    if using in ("llama", "ollama"):
+        base = resolve_http_base(using, cfg["ai_base_url"])
+        model = cfg["ai_model"]
+        if not model:
+            raise ValueError(("llama" if using == "llama" else "Ollama") + " 还没选模型。请先获取可用模型。")
+        return _call_http_retry(page_text, base, model, key if using == "llama" else "", using, 300)
+    if not cfg["ai_api_ready"]:
+        raise ValueError("API 还没填完整。请在设置里填写接口地址、模型名和 API Key，或改用本地模型。")
+    base = cfg["ai_base_url"]
+    model = cfg["ai_model"]
+    errors = []
+    try:
+        return _call_http_retry(page_text, base, model, key, "api", 120)
+    except Exception as exc:
+        errors.append(str(exc))
+        if cfg["ai_provider"] not in ("auto", "api"):
+            raise
+    others = []
+    try:
+        others = [name for name in _models_from_base(base, key) if name != model]
+    except Exception:
+        others = []
+    for other in others:
+        try:
+            text, meta = _call_http_retry(page_text, base, other, key, "api", 120)
+            meta["fallback_from"] = model
+            return text, meta
+        except Exception as exc:
+            errors.append(str(exc))
+    if cfg["ai_provider"] == "auto":
+        probed = probe_local_servers()
+        if probed.get("llama"):
+            try:
+                llama_models = _models_from_base(probed["llama"])
+            except Exception:
+                llama_models = list_llama_preset_models()
+            if llama_models:
+                try:
+                    return _call_http_retry(page_text, probed["llama"], llama_models[0], "", "llama", 300)
+                except Exception as exc:
+                    errors.append(str(exc))
+        if probed.get("ollama"):
+            try:
+                ollama_models = _models_from_base(probed["ollama"])
+            except Exception:
+                ollama_models = list_ollama_cli_models()
+            if ollama_models:
+                try:
+                    return _call_http_retry(page_text, probed["ollama"], ollama_models[0], "", "ollama", 300)
+                except Exception as exc:
+                    errors.append(str(exc))
+        if cfg["ai_local_ready"]:
+            try:
+                return _call_local(page_text)
+            except Exception as exc:
+                errors.append(str(exc))
+    hint = ""
+    if others:
+        hint = " 同一接口还可选：" + "、".join(others[:8]) + "。"
+    raise ValueError(errors[0] + hint)
+
+
+def list_ai_models(body: dict | None = None) -> dict:
+    body = body or {}
+    raw = _raw_config()
+    provider = body.get("ai_provider") if body.get("ai_provider") in AI_PROVIDERS else (raw.get("ai_provider") if raw.get("ai_provider") in AI_PROVIDERS else "auto")
+    base = str(body.get("ai_base_url") if isinstance(body.get("ai_base_url"), str) else raw.get("ai_base_url") or "").strip()
+    key = str(body.get("ai_api_key") or "").strip() or str(raw.get("ai_api_key") or "").strip()
+    if provider == "local":
+        models = list_local_models()
+        return {"ok": bool(models), "provider": "local", "models": models, "reachable": True, "message": ("找到 " + str(len(models)) + " 个本地 GGUF") if models else "models/LLM 里没有 .gguf"}
+    if provider == "auto" and base and not _is_local_url(base):
+        provider = "api"
+    if provider == "ollama" or (provider == "auto" and (not base or "11434" in base)):
+        target = resolve_http_base("ollama", base)
+        try:
+            models = _models_from_base(target, timeout=4)
+            return {"ok": True, "provider": "ollama", "base_url": target, "models": models, "reachable": True, "message": "Ollama 找到 " + str(len(models)) + " 个模型"}
+        except Exception as exc:
+            models = list_ollama_cli_models()
+            if models:
+                return {"ok": True, "provider": "ollama", "base_url": target, "models": models, "reachable": False, "message": "Ollama 服务没连上，先列出本机 ollama list 的模型"}
+            if provider == "ollama":
+                return {"ok": False, "provider": "ollama", "base_url": target, "models": [], "reachable": False, "message": "连不上 Ollama：" + str(exc)}
+    if provider == "llama" or provider == "auto":
+        targets = []
+        if base and _is_local_url(base) and "11434" not in base:
+            targets.append(base)
+        for url in LLAMA_DEFAULTS:
+            if url not in targets:
+                targets.append(url)
+        last_err = ""
+        for target in targets:
+            try:
+                models = _models_from_base(target, timeout=4)
+                return {"ok": True, "provider": "llama", "base_url": target, "models": models, "reachable": True, "message": "llama 找到 " + str(len(models)) + " 个模型"}
+            except Exception as exc:
+                last_err = str(exc)
+        models = list_llama_preset_models()
+        if models:
+            return {"ok": True, "provider": "llama", "base_url": targets[0], "models": models, "reachable": False, "message": "llama 服务没在运行，先列出本机 llama 配置里的模型。启动 llama 后再获取一次。"}
+        if provider == "llama":
+            return {"ok": False, "provider": "llama", "base_url": targets[0], "models": [], "reachable": False, "message": "连不上 llama：" + last_err}
+    if not base:
+        return {"ok": False, "provider": provider, "models": [], "reachable": False, "message": "请先填写 API 接口地址"}
+    try:
+        models = _models_from_base(base, key)
+        return {"ok": True, "provider": "api", "base_url": base, "models": models, "reachable": True, "message": "API 找到 " + str(len(models)) + " 个模型"}
+    except Exception as exc:
+        return {"ok": False, "provider": "api", "base_url": base, "models": [], "reachable": False, "message": "获取 API 模型失败：" + str(exc)}
 
 
 def _page_for_local(name: str) -> tuple[str, dict, str]:
@@ -569,17 +923,24 @@ def receive_output(body: dict) -> dict:
 
 def test_ai() -> dict:
     cfg = ai_config()
-    if cfg["ai_using"] == "local":
+    using = cfg["ai_using"]
+    if using == "local":
         if not cfg["ai_llama_available"]:
             return {"ok": False, "message": "当前环境没有 llama_cpp，本地模型不可用"}
         if not cfg["ai_local_model"] or not os.path.isfile(os.path.join(llm_dir(), cfg["ai_local_model"])):
             return {"ok": False, "message": "models/LLM 里没有可用的 .gguf"}
         return {"ok": True, "message": "将使用本地模型：" + cfg["ai_local_model"]}
-    if not cfg["ai_api_ready"]:
+    if using == "api" and not cfg["ai_api_ready"]:
         return {"ok": False, "message": "API 还没填完整：需要接口地址、模型名，以及 API Key（本机接口可以不填 Key）"}
+    if using in ("llama", "ollama") and not cfg["ai_model"]:
+        return {"ok": False, "message": ("llama" if using == "llama" else "Ollama") + " 还没选模型，请先获取可用模型"}
     try:
         text, meta = call_ai("请只输出 {\"notes\":\"ok\"}")
-        return {"ok": True, "message": "API 可用：" + meta.get("model", ""), "sample": _clip(text, 120)}
+        label = {"api": "API", "llama": "llama", "ollama": "Ollama", "local": "本地模型"}.get(meta.get("provider") or using, "API")
+        message = label + " 可用：" + meta.get("model", "")
+        if meta.get("fallback_from"):
+            message = meta.get("fallback_from") + " 暂时不可用，已改用 " + meta.get("model", "")
+        return {"ok": True, "message": message, "sample": _clip(text, 120)}
     except Exception as exc:
         return {"ok": False, "message": str(exc)}
 
@@ -635,8 +996,16 @@ def register_routes(routes, prefix: str) -> None:
     async def test_api(_request):
         return web.json_response(await asyncio.to_thread(test_ai))
 
+    async def models_api(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return web.json_response(await asyncio.to_thread(list_ai_models, body or {}))
+
     routes.get(f"{prefix}/ai/recommend")(recommend_api)
     routes.post(f"{prefix}/ai/extract")(extract_api)
     routes.get(f"{prefix}/ai/status")(status_api)
     routes.post(f"{prefix}/ai/save")(save_api)
     routes.get(f"{prefix}/ai/test")(test_api)
+    routes.post(f"{prefix}/ai/models")(models_api)
