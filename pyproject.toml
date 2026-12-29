@@ -1,0 +1,6 @@
+[project]
+name = "comfyui-unet-gallery-loader"
+version = "1.0.0"
+description = "UNet / diffusion model loader with a preview-gallery manager (folder tree, search, previews, Civitai lookup by hash)."
+requires-python = ">=3.10"
+dependencies = []
